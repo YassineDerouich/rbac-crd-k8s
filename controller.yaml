@@ -1,0 +1,91 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dummysite-controller-code
+data:
+  controller.py: |
+    import kopf
+    import kubernetes.client
+    from kubernetes import client, config
+
+    # On utilise kopf ici car c'est plus lisible, 
+    # mais la logique reste la même avec la librairie standard (Watch)
+
+    @kopf.on.create('stable.dwk', 'v1', 'dummysites')
+    def create_fn(spec, name, namespace, logger, **kwargs):
+        url = spec.get('website_url')
+        if not url:
+            raise kopf.PermanentError("website_url must be set")
+
+        logger.info(f"Creating a mirror for {url}")
+
+        # Définition du Deployment qui va héberger le site cloné
+        deployment_body = {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": name,
+                "labels": {"app": name}
+            },
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": name}},
+                "template": {
+                    "metadata": {"labels": {"app": name}},
+                    "spec": {
+                        "volumes": [{"name": "shared-data", "emptyDir": {}}],
+                        # 1. L'Init Container télécharge le site
+                        "initContainers": [{
+                            "name": "downloader",
+                            "image": "curlimages/curl",
+                            "command": ["sh", "-c", f"curl -L {url} -o /data/index.html"],
+                            "volumeMounts": [{"name": "shared-data", "mountPath": "/data"}]
+                        }],
+                        # 2. Nginx sert le fichier téléchargé
+                        "containers": [{
+                            "name": "nginx",
+                            "image": "nginx:alpine",
+                            "ports": [{"containerPort": 80}],
+                            "volumeMounts": [{"name": "shared-data", "mountPath": "/usr/share/nginx/html"}]
+                        }]
+                    }
+                }
+            }
+        }
+
+        # On instancie l'API AppsV1 pour créer le Deployment
+        api = kubernetes.client.AppsV1Api()
+        # On rend le DummySite propriétaire du Deployment (pour le garbage collection auto)
+        kopf.adopt(deployment_body)
+        
+        obj = api.create_namespaced_deployment(namespace=namespace, body=deployment_body)
+        logger.info(f"Deployment {obj.metadata.name} created")
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dummysite-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dummysite-controller
+  template:
+    metadata:
+      labels:
+        app: dummysite-controller
+    spec:
+      serviceAccountName: dummysite-controller-sa
+      containers:
+      - name: controller
+        image: python:3.9-slim
+        # On installe les librairies au démarrage puis on lance le script
+        command: ["sh", "-c", "pip install kopf kubernetes && kopf run /app/controller.py --verbose"]
+        volumeMounts:
+        - name: code
+          mountPath: /app
+      volumes:
+      - name: code
+        configMap:
+          name: dummysite-controller-code
